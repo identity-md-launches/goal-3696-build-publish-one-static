@@ -66,6 +66,12 @@ img { display: block; max-width: 100%; }
 .item.launch .pic img { width: 100%; }
 .pic .tile { max-width: 320px; }
 .textcard { aspect-ratio: 1 / 1; align-items: center; padding: 24px; background: var(--paper); overflow: auto; }
+/* mint art: large, in its own shape, never cropped (contain inside the box, no fixed ratio) */
+.pic.mint-pic { padding: 0; }
+.pic.mint-pic img { width: 100%; height: auto; max-height: 80vh; object-fit: contain; }
+.textcard.pending p { color: var(--mute); }
+.item.wish .pic, .item.wish .textcard { background: var(--wish); }
+.btn.contract { font-weight: 400; }
 .textcard p { margin: 0; font: 15px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; text-align: center; }
 
 .status { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 16px;

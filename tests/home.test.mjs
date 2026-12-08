@@ -110,9 +110,10 @@ test('renderHome builds strip + feed with text nodes only', () => {
   // text card
   const m8 = items.find((i) => i.textContent.includes('minted mintr #8'));
   assert.equal(m8.byClass('textcard')[0].textContent, 'a poem\n<b>not bold</b>');
-  // unsafe image -> no picture, no tx link, unknown time shown
+  // unsafe image -> never loaded; the square text card instead; no tx link, unknown time shown
   const m9 = items.find((i) => i.textContent.includes('minted mintr #9'));
-  assert.equal(m9.byClass('pic').length, 0);
+  assert.equal(m9.byTag('img').length, 0);
+  assert.equal(m9.byClass('textcard')[0].textContent, 'mintr #9');
   assert.ok(!m9.byTag('a').some((a) => a.textContent === 'tx'));
   assert.ok(m9.textContent.includes('time unknown'));
   // links

@@ -2,6 +2,9 @@
 // Read-only. No wallet, no balances, no prices, no transactions.
 // All chain text is written with text nodes, never as HTML.
 
+import { mintImageSrc, fillMint, textCard, createMintLoader } from './mint-picture.mjs';
+
+export { mintImageSrc };
 export const ZERO = '0x0000000000000000000000000000000000000000';
 export const HIDDEN = new Set(['Approval', 'ApprovalForAll', 'Transfer']);
 const WEEK = 7 * 24 * 60 * 60;
@@ -103,13 +106,44 @@ export function visibleEvents(events) {
     ev && typeof ev === 'object' && isAddress(ev.app) && (!HIDDEN.has(ev.event) || isMint(ev)));
 }
 
-// One "new app" item per launch plus visible events, newest first.
+// Contracts grouped by launch: one group per launchNumber (an app without one is its own group).
+// The group's lead contract is the one with a site, then a screenshot, then the earliest deployed.
+export function launchGroups(apps) {
+  const groups = new Map();
+  for (const [k, a] of Object.entries(apps || {})) {
+    if (!isAddress(k) || !a || typeof a !== 'object') continue;
+    const addr = k.toLowerCase();
+    const n = num(a.launchNumber);
+    const key = n != null ? `launch:${n}` : `addr:${addr}`;
+    if (!groups.has(key)) groups.set(key, { key, launchNumber: n, contracts: [] });
+    groups.get(key).contracts.push(addr);
+  }
+  const score = (addr) => { const a = apps[addr] || apps[addr.toLowerCase()] || {}; return (safeUrl(a.siteUrl) ? 2 : 0) + (a.previewUrl ? 1 : 0); };
+  for (const g of groups.values()) {
+    const at = (addr) => (apps[addr] || {});
+    g.contracts.sort((x, y) => (score(y) - score(x)) ||
+      ((num(at(x).launchBlock) ?? Infinity) - (num(at(y).launchBlock) ?? Infinity)) || (x < y ? -1 : x > y ? 1 : 0));
+    g.lead = g.contracts[0];
+  }
+  return [...groups.values()];
+}
+
+const pickApp = (apps, contracts, fn) => { for (const c of contracts) { const v = fn(apps[c] || {}); if (v != null && v !== '') return v; } return null; };
+
+// One "new app" item per launch (not per contract) plus visible events, newest first.
 export function buildFeed(apps, events) {
   const items = [];
-  for (const [addr, a] of Object.entries(apps || {})) {
-    if (!isAddress(addr) || !a || typeof a !== 'object') continue;
-    items.push({ kind: 'launch', app: addr.toLowerCase(), block: num(a.launchBlock), logIndex: -1,
-      time: num(a.launchTime), tx: a.launchTx ?? null, launchNumber: num(a.launchNumber) });
+  const byAddr = {};
+  for (const [k, a] of Object.entries(apps || {})) if (isAddress(k) && a && typeof a === 'object') byAddr[k.toLowerCase()] = a;
+  for (const g of launchGroups(byAddr)) {
+    const a = byAddr[g.lead];
+    const blocks = g.contracts.map((c) => num(byAddr[c].launchBlock)).filter((b) => b != null);
+    const times = g.contracts.map((c) => num(byAddr[c].launchTime)).filter((t) => t != null);
+    items.push({ kind: 'launch', app: g.lead, contracts: g.contracts,
+      block: blocks.length ? Math.max(...blocks) : null, logIndex: -1,
+      time: times.length ? Math.max(...times) : null,
+      tx: (typeof a.launchTx === 'string' && TX.test(a.launchTx)) ? a.launchTx : pickApp(byAddr, g.contracts, (x) => (typeof x.launchTx === 'string' && TX.test(x.launchTx) ? x.launchTx : null)),
+      launchNumber: g.launchNumber });
   }
   for (const ev of visibleEvents(events)) {
     items.push({ kind: 'event', ...ev, app: ev.app.toLowerCase(), block: num(ev.block),
@@ -128,17 +162,46 @@ export function buildFeed(apps, events) {
   return items;
 }
 
-// Apps with a site, most visible events in the last 7 days first.
+// Apps to play with: one card per launch and site (contracts of one launch that share a site
+// are one playable app). Ranked by visible events (approvals and plain transfers hidden) in the
+// last 7 days across all of the card's contracts, then newest launch first.
 export function rankApps(apps, events, now = Math.floor(Date.now() / 1000)) {
   const counts = {};
   for (const ev of visibleEvents(events)) {
     const t = num(ev.time);
-    if (t != null && t >= now - WEEK && t <= now + 3600) counts[ev.app.toLowerCase()] = (counts[ev.app.toLowerCase()] || 0) + 1;
+    const a = ev.app.toLowerCase();
+    if (t != null && t >= now - WEEK && t <= now + 3600) counts[a] = (counts[a] || 0) + 1;
   }
-  return Object.entries(apps || {})
-    .filter(([addr, a]) => isAddress(addr) && a && safeUrl(a.siteUrl))
-    .map(([addr, a]) => ({ addr: addr.toLowerCase(), app: a, recent: counts[addr.toLowerCase()] || 0 }))
-    .sort((x, y) => (y.recent - x.recent) || ((num(y.app.launchNumber) ?? 0) - (num(x.app.launchNumber) ?? 0)));
+  const byAddr = {};
+  for (const [k, a] of Object.entries(apps || {})) if (isAddress(k) && a && typeof a === 'object') byAddr[k.toLowerCase()] = a;
+  const cards = [];
+  for (const g of launchGroups(byAddr)) {
+    const bySite = new Map();
+    for (const c of g.contracts) {
+      const site = safeUrl(byAddr[c].siteUrl);
+      if (!site) continue;
+      const key = site.replace(/\/+$/, '').toLowerCase();
+      if (!bySite.has(key)) bySite.set(key, []);
+      bySite.get(key).push(c);
+    }
+    // contracts of the launch without a site of their own count toward its first (lead) card
+    const siteless = g.contracts.filter((c) => !safeUrl(byAddr[c].siteUrl));
+    let first = true;
+    for (const contracts of bySite.values()) {
+      const lead = contracts[0];
+      const counted = first ? [...contracts, ...siteless] : contracts;
+      first = false;
+      const app = { ...byAddr[lead] };
+      if (!(typeof app.description === 'string' && app.description.trim())) {
+        app.description = pickApp(byAddr, contracts, (x) => (typeof x.description === 'string' && x.description.trim() ? x.description : null));
+      }
+      if (!app.previewUrl) app.previewUrl = pickApp(byAddr, contracts, (x) => x.previewUrl || null);
+      const recent = counted.reduce((n, c) => n + (counts[c] || 0), 0);
+      cards.push({ addr: lead, app, recent, contracts });
+    }
+  }
+  return cards.sort((x, y) => (y.recent - x.recent) ||
+    ((num(y.app.launchNumber) ?? 0) - (num(x.app.launchNumber) ?? 0)) || (x.addr < y.addr ? -1 : x.addr > y.addr ? 1 : 0));
 }
 
 export function timeText(t, now = Math.floor(Date.now() / 1000)) {
@@ -185,9 +248,10 @@ export function nameTile(doc, name) {
   return h(doc, 'div', { class: 'tile', 'aria-hidden': 'true' }, h(doc, 'span', null, name));
 }
 
-function appCard(doc, { addr, app, recent }, media) {
+function appCard(doc, { addr, app, recent, contracts }, media) {
   const name = appName({ [addr]: app }, addr);
-  const src = previewOf(addr, app, media);
+  let src = previewOf(addr, app, media);
+  for (const c of contracts || []) { if (src) break; src = previewOf(c, null, media); }
   const site = safeUrl(app.siteUrl);
   const line = typeof app.description === 'string' && app.description.trim() ? app.description.trim() : null;
   return h(doc, 'li', { class: 'card' },
@@ -200,33 +264,65 @@ function appCard(doc, { addr, app, recent }, media) {
         link(doc, site, 'open', 'btn', true))));
 }
 
-export function mintPicture(doc, ev, apps, media) {
-  const id = ev.tokenId ?? ev.args?.tokenId;
-  const m = media?.[`mint:${ev.app}:${id}`];
-  if (!m) return null;
-  const src = safeUrl(m.src, { relative: true });
-  const alt = `${appName(apps, ev.app)} #${id}`;
-  if (src) return h(doc, 'figure', { class: 'pic' }, img(doc, src, alt));
-  if (typeof m.text === 'string' && m.text.trim()) {
-    return h(doc, 'figure', { class: 'pic textcard' }, h(doc, 'p', null, m.text));
-  }
-  return null;
+export function mintId(ev) {
+  const id = ev?.tokenId ?? ev?.args?.tokenId ?? ev?.args?.id;
+  return id != null && /^\d+$/.test(String(id)) ? String(id) : null;
 }
 
-export function feedItem(doc, it, apps, media, names, now) {
+// The loader start() sets up in the browser (live.mjs mintMedia, deduplicated, bounded).
+let defaultLoader = null;
+export function setMintLoader(l) { defaultLoader = l || null; }
+
+// A mint's picture: the whole image (bundled, https or bounded data:image) or a square
+// plain-text card, also when the image fails. Only an NFT mint (with a token id) gets one.
+// Uncached ones show their label card at once and are looked up when they enter view.
+// ctx: {loader?, eager?, onMedia?(key, m)}
+export function mintPicture(doc, ev, apps, media, ctx = {}) {
+  const id = mintId(ev);
+  if (id == null) return null;
+  const app = String(ev.app).toLowerCase();
+  const key = `mint:${app}:${id}`;
+  const label = `${appName(apps, app)} #${id}`;
+  const m = media?.[key];
+  if (m && typeof m === 'object') {
+    const fig = doc.createElement('figure');
+    fillMint(fig, m, { label, eager: Boolean(ctx.eager) });
+    return fig;
+  }
+  const fig = textCard(doc, null, label);
+  fig.className = 'pic textcard pending';
+  const loader = ctx.loader === undefined ? defaultLoader : ctx.loader;
+  if (loader && typeof loader.watch === 'function') {
+    loader.watch(fig, app, id, (got) => {
+      if (got && typeof got === 'object') {
+        if (typeof ctx.onMedia === 'function') ctx.onMedia(key, got);
+        fillMint(fig, got, { label });
+      } else {
+        fig.className = 'pic textcard';
+      }
+    });
+  }
+  return fig;
+}
+
+export function feedItem(doc, it, apps, media, names, now, ctx = {}) {
   const app = apps?.[it.app];
   const name = appName(apps, it.app);
   const site = safeUrl(app?.siteUrl);
   const tx = txUrl(it.tx);
-  let pic = null; let sentence; let cls = 'item';
+  let pic = null; let sentence; let cls = 'item'; let contractLinks = [];
   if (it.kind === 'launch') {
     sentence = `new app: ${name}`;
     cls += ' launch';
     const src = previewOf(it.app, app, media);
     pic = h(doc, 'figure', { class: 'pic' }, src ? img(doc, src, `screenshot of ${name}`) : nameTile(doc, name));
+    if (Array.isArray(it.contracts) && it.contracts.length > 1) {
+      sentence += ` · ${it.contracts.length} contracts`;
+      contractLinks = it.contracts.map((c) => link(doc, `#/app/${c}`, appName(apps, c), 'btn contract'));
+    }
   } else {
     sentence = describeEvent(it, apps, names);
-    if (isMint(it)) { cls += ' mint'; pic = mintPicture(doc, it, apps, media); }
+    if (isMint(it)) { cls += ' mint'; pic = mintPicture(doc, it, apps, media, ctx); }
     if (isWish(it, apps)) cls += ' wish';
   }
   const person = it.kind === 'event' ? (it.person || it.app) : null;
@@ -239,6 +335,7 @@ export function feedItem(doc, it, apps, media, names, now) {
     h(doc, 'div', { class: 'links' },
       person && isAddress(person) ? link(doc, `#/profile/${person.toLowerCase()}`, walletLabel(person, names), 'btn') : null,
       link(doc, `#/app/${it.app}`, 'app', 'btn'),
+      ...contractLinks,
       site ? link(doc, site, 'site', 'btn', true) : null,
       tx ? link(doc, tx, 'tx', 'btn', true) : null));
 }
@@ -280,7 +377,8 @@ export function overlayWritten(apps, written) {
   return out;
 }
 
-// renderHome(root, {apps, events, media, names?, now?, status?, onRetry?})
+// renderHome(root, {apps, events, media, names?, now?, status?, onRetry?, mintLoader?, onMedia?, eagerMints?})
+// mintLoader: createMintLoader(...) for mints with no cached picture (default: the one start() set).
 // status: {state: 'snapshot'|'live'|'loading'|'error', text}
 export function renderHome(root, opts = {}) {
   const doc = root.ownerDocument;
@@ -308,14 +406,22 @@ export function renderHome(root, opts = {}) {
   if (bar) sec.appendChild(bar);
   if (feed.length) {
     const ol = h(doc, 'ol', { class: 'items' });
-    for (const it of feed.slice(0, limit)) ol.appendChild(feedItem(doc, it, apps, media, names, now));
+    // The first few mint pictures load at once; later art is lazy (and looked up as it nears view).
+    let mints = 0;
+    const eagerMints = opts.eagerMints ?? 3;
+    for (const it of feed.slice(0, limit)) {
+      const nft = it.kind === 'event' && isMint(it) && mintId(it) != null;
+      const ctx = { loader: opts.mintLoader, onMedia: opts.onMedia, eager: nft && mints < eagerMints };
+      if (nft) mints++;
+      ol.appendChild(feedItem(doc, it, apps, media, names, now, ctx));
+    }
     sec.appendChild(ol);
     if (feed.length > limit) sec.appendChild(h(doc, 'p', { class: 'empty' }, `showing the newest ${limit} of ${feed.length}`));
   } else {
     sec.appendChild(h(doc, 'p', { class: 'empty' }, 'nothing in the feed yet'));
   }
   root.replaceChildren(strip, sec);
-  return { apps: ranked.length, items: feed.length };
+  return { apps: ranked.length, items: feed.length, launches: feed.filter((i) => i.kind === 'launch').length };
 }
 
 // ---------- startup (browser only) ----------
@@ -380,6 +486,23 @@ export async function start(root, win = globalThis) {
     draw();
   }
   state.retry = refresh;
+  // Uncached NFT mints: live.mjs mintMedia, looked up once each, a few at a time, as they enter view.
+  // The snapshot is drawn first and never waits for this.
+  if (!defaultLoader && win.document) {
+    const loadLive = typeof win.appcaster?.loadLive === 'function' ? win.appcaster.loadLive : () => import('./live.mjs');
+    setMintLoader(createMintLoader({
+      concurrency: 3,
+      Observer: win.IntersectionObserver,
+      load: async (app, id) => {
+        const mod = await loadLive();
+        if (!mod || typeof mod.mintMedia !== 'function') return null;
+        const f = typeof mod.timedFetch === 'function' ? mod.timedFetch(win.fetch?.bind(win) || globalThis.fetch, 20000) : undefined;
+        const got = await mod.mintMedia(app, id, { fetch: f });
+        if (got && typeof got === 'object') state.media[`mint:${String(app).toLowerCase()}:${id}`] = got;
+        return got;
+      },
+    }));
+  }
   // Pick up route/live when they are assigned after start().
   const hook = (name, onSet) => {
     const d = Object.getOwnPropertyDescriptor(ns, name);
