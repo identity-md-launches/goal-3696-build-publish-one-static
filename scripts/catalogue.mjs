@@ -16,7 +16,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const API = 'https://api.imd.fun';
-export const SOURCIFY = 'https://sourcify.dev/server/files/any/1/';
+export const SOURCIFY = 'https://sourcify.dev/server/v2/contract/1/';
+export const SOURCIFY_QUERY = '?fields=abi';
 export const RPC = 'https://rpc.mevblocker.io';
 export const CHAIN_ID = 1;
 
@@ -194,6 +195,7 @@ export function joinSites(apps, sites, siteMap = SITE_MAP) {
 
 // Sourcify returns {status, files:[{name, path, content}]}; the ABI is metadata.json output.abi.
 export function abiFromSourcify(body) {
+  if (body && Array.isArray(body.abi)) return body.abi; // v2 /contract/1/<addr>?fields=abi
   const files = body && Array.isArray(body.files) ? body.files : Array.isArray(body) ? body : null;
   if (!files) return null;
   const meta = files.find((f) => f && f.name === 'metadata.json') || files.find((f) => /metadata\.json$/.test(f?.path || ''));
@@ -230,7 +232,7 @@ export async function fetchAbis(addresses, fetchJson, prior = {}, opts = {}) {
     if (!refetch && Array.isArray(prior[addr])) { abis[addr] = prior[addr]; return; }
     if (now() - start > budgetMs) { unchecked.push(addr); return; }
     try {
-      const body = await fetchJson(SOURCIFY + addr, { allow404: true });
+      const body = await fetchJson(SOURCIFY + addr + SOURCIFY_QUERY, { allow404: true });
       const abi = body ? abiFromSourcify(body) : null;
       if (abi) abis[addr] = abi; else missing.push(addr);
     } catch {

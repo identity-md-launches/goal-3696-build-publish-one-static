@@ -91,7 +91,7 @@ export function isWish(ev, apps) {
   return /wish/i.test(String(ev.event || '')) || (typeof tpl === 'string' && /\bwish/i.test(tpl));
 }
 
-function num(v) {
+export function num(v) {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
   return null;
@@ -155,7 +155,7 @@ export function timeText(t, now = Math.floor(Date.now() / 1000)) {
 
 // ---------- DOM ----------
 
-function h(doc, tag, attrs, ...kids) {
+export function h(doc, tag, attrs, ...kids) {
   const el = doc.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
@@ -168,20 +168,20 @@ function h(doc, tag, attrs, ...kids) {
   return el;
 }
 
-function link(doc, href, text, cls, external) {
+export function link(doc, href, text, cls, external) {
   return h(doc, 'a', { href, class: cls, ...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {}) }, text);
 }
 
-function img(doc, src, alt, cls) {
+export function img(doc, src, alt, cls) {
   return h(doc, 'img', { src, alt, class: cls, loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
 }
 
-function previewOf(addr, app, media) {
+export function previewOf(addr, app, media) {
   const m = media?.[`preview:${addr}`];
   return safeUrl(m?.src, { relative: true }) || safeUrl(app?.previewUrl, { relative: true });
 }
 
-function nameTile(doc, name) {
+export function nameTile(doc, name) {
   return h(doc, 'div', { class: 'tile', 'aria-hidden': 'true' }, h(doc, 'span', null, name));
 }
 
@@ -200,7 +200,7 @@ function appCard(doc, { addr, app, recent }, media) {
         link(doc, site, 'open', 'btn', true))));
 }
 
-function mintPicture(doc, ev, apps, media) {
+export function mintPicture(doc, ev, apps, media) {
   const id = ev.tokenId ?? ev.args?.tokenId;
   const m = media?.[`mint:${ev.app}:${id}`];
   if (!m) return null;
@@ -213,7 +213,7 @@ function mintPicture(doc, ev, apps, media) {
   return null;
 }
 
-function feedItem(doc, it, apps, media, names, now) {
+export function feedItem(doc, it, apps, media, names, now) {
   const app = apps?.[it.app];
   const name = appName(apps, it.app);
   const site = safeUrl(app?.siteUrl);
@@ -243,6 +243,43 @@ function feedItem(doc, it, apps, media, names, now) {
       tx ? link(doc, tx, 'tx', 'btn', true) : null));
 }
 
+export function etherscanAddr(a) {
+  return isAddress(a) ? `https://etherscan.io/address/${a.toLowerCase()}` : null;
+}
+
+// The status line every page shows; 'try again' once live data (or the snapshot) failed.
+export function statusBar(doc, st, onRetry) {
+  if (!st || !st.text) return null;
+  const bar = h(doc, 'div', { class: `status ${st.state || ''}`, role: 'status' }, h(doc, 'span', null, String(st.text)));
+  if (st.state === 'error' && typeof onRetry === 'function') {
+    const b = h(doc, 'button', { type: 'button', class: 'btn retry' }, 'try again');
+    b.addEventListener('click', () => onRetry());
+    bar.appendChild(b);
+  }
+  return bar;
+}
+
+// written.json (contract -> {description, siteUrl, templates}) laid over apps.json.
+// Only plain strings are taken; unknown contracts are ignored.
+export function overlayWritten(apps, written) {
+  const out = { ...(apps || {}) };
+  if (!written || typeof written !== 'object' || Array.isArray(written)) return out;
+  for (const [k, w] of Object.entries(written)) {
+    const addr = String(k).toLowerCase();
+    if (!isAddress(addr) || !out[addr] || !w || typeof w !== 'object') continue;
+    const a = { ...out[addr] };
+    if (typeof w.description === 'string' && w.description.trim()) a.description = w.description.trim();
+    if (typeof w.siteUrl === 'string' && safeUrl(w.siteUrl)) a.siteUrl = w.siteUrl.trim();
+    if (w.templates && typeof w.templates === 'object' && !Array.isArray(w.templates)) {
+      const t = { ...(a.templates && typeof a.templates === 'object' ? a.templates : {}) };
+      for (const [ev, tpl] of Object.entries(w.templates)) if (typeof tpl === 'string' && tpl.trim()) t[ev] = tpl;
+      a.templates = t;
+    }
+    out[addr] = a;
+  }
+  return out;
+}
+
 // renderHome(root, {apps, events, media, names?, now?, status?, onRetry?})
 // status: {state: 'snapshot'|'live'|'loading'|'error', text}
 export function renderHome(root, opts = {}) {
@@ -267,16 +304,8 @@ export function renderHome(root, opts = {}) {
 
   const feed = buildFeed(apps, events);
   const sec = h(doc, 'section', { class: 'feed', 'aria-label': 'feed' });
-  const st = opts.status;
-  if (st && st.text) {
-    const bar = h(doc, 'div', { class: `status ${st.state || ''}`, role: 'status' }, h(doc, 'span', null, st.text));
-    if (st.state === 'error' && typeof opts.onRetry === 'function') {
-      const b = h(doc, 'button', { type: 'button', class: 'btn retry' }, 'try again');
-      b.addEventListener('click', () => opts.onRetry());
-      bar.appendChild(b);
-    }
-    sec.appendChild(bar);
-  }
+  const bar = statusBar(doc, opts.status, opts.onRetry);
+  if (bar) sec.appendChild(bar);
   if (feed.length) {
     const ol = h(doc, 'ol', { class: 'items' });
     for (const it of feed.slice(0, limit)) ol.appendChild(feedItem(doc, it, apps, media, names, now));
@@ -307,42 +336,72 @@ function mergeEvents(a, b) {
   return [...seen.values()];
 }
 
-// Integration point: a sibling module may set window.appcaster.live = async (state) =>
-// ({apps?, events?, media?, names?}) to read newer blocks. Its result is merged over the snapshot.
+// Integration points. Sibling modules register on window.appcaster in any load order:
+//  - views.mjs sets appcaster.route(hash, root, state) -> true when it drew the page;
+//  - live.mjs sets appcaster.live(state) -> {apps?, events?, media?, names?} for newer blocks.
+// home.mjs never imports them, so a missing live.mjs (404) leaves the page working on the snapshot.
+// A module that registers after start() is picked up through a setter (or at DOMContentLoaded,
+// which fires only after every deferred module script has run).
 export async function start(root, win = globalThis) {
-  const ns = (win.appcaster = win.appcaster || {});
+  const ns = (win.appcaster && typeof win.appcaster === 'object') ? win.appcaster : (win.appcaster = {});
+  const cur = () => ((win.appcaster && typeof win.appcaster === 'object') ? win.appcaster : ns);
   const state = { apps: {}, events: [], media: {}, names: null, status: { state: 'loading', text: 'loading snapshot…' } };
+  let ready = false; let liveTried = false; let inflight = null;
   const draw = () => {
     const hash = String(win.location?.hash || '');
-    if (hash && hash !== '#' && hash !== '#/' && typeof ns.route === 'function' && ns.route(hash, root, state) === true) return;
+    const route = cur().route;
+    if (hash && hash !== '#' && hash !== '#/' && typeof route === 'function') {
+      try { if (route(hash, root, state) === true) return; } catch { /* fall back to home */ }
+    }
     renderHome(root, { ...state, onRetry: refresh });
   };
-  async function refresh() {
+  function refresh() {
+    if (!inflight) inflight = doRefresh().finally(() => { inflight = null; });
+    return inflight;
+  }
+  async function doRefresh() {
     if (!state.loaded) { await loadSnapshot(); draw(); }
-    if (typeof ns.live !== 'function') return;
-    state.status = { state: 'loading', text: `showing snapshot${state.snapTo ? ` to block ${state.snapTo}` : ''} · reading newer blocks…` };
+    const live = cur().live;
+    if (typeof live !== 'function') return;
+    liveTried = true;
+    state.status = { state: 'loading', text: `showing snapshot${state.snapTo != null ? ` to block ${state.snapTo}` : ''} · reading newer blocks…` };
     draw();
     try {
-      const fresh = await ns.live(state);
-      if (fresh?.apps) state.apps = { ...state.apps, ...fresh.apps };
+      const fresh = await live(state);
+      if (fresh?.apps && typeof fresh.apps === 'object') state.apps = { ...state.apps, ...fresh.apps };
+      if (state.written) state.apps = overlayWritten(state.apps, state.written);
       if (Array.isArray(fresh?.events)) state.events = mergeEvents(state.events, fresh.events);
-      if (fresh?.media) state.media = { ...state.media, ...fresh.media };
-      if (fresh?.names) state.names = { ...(state.names || {}), ...fresh.names };
+      if (fresh?.media && typeof fresh.media === 'object') state.media = { ...state.media, ...fresh.media };
+      if (fresh?.names && typeof fresh.names === 'object') state.names = { ...(state.names || {}), ...fresh.names };
       state.status = { state: 'live', text: 'live' };
     } catch {
-      state.status = { state: 'error', text: 'live data failed · showing the snapshot' };
+      state.status = { state: 'error', text: `live data failed · showing the snapshot${state.snapTo != null ? ` to block ${state.snapTo}` : ''}` };
     }
     draw();
   }
+  state.retry = refresh;
+  // Pick up route/live when they are assigned after start().
+  const hook = (name, onSet) => {
+    const d = Object.getOwnPropertyDescriptor(ns, name);
+    if (d && (!d.configurable || d.get || d.set)) return;
+    let v = ns[name];
+    Object.defineProperty(ns, name, { configurable: true, enumerable: true, get: () => v,
+      set: (f) => { v = f; if (ready && typeof f === 'function') onSet(); } });
+  };
+  hook('route', () => draw());
+  hook('live', () => { if (!liveTried) refresh(); });
   ns.state = state; ns.refresh = refresh; ns.renderHome = renderHome; ns.redraw = draw;
 
   async function loadSnapshot() {
-    const [apps, snap, media] = await Promise.all([
+    const [apps, snap, media, written] = await Promise.all([
       getJson(['./apps.json', './data/apps.json']),
       getJson(['./events.json', './data/events.json']),
       getJson(['./media.json', './data/media.json']),
+      getJson(['./written.json']),
     ]);
-    if (apps && typeof apps === 'object' && !Array.isArray(apps)) state.apps = apps;
+    if (written && typeof written === 'object' && !Array.isArray(written)) state.written = written;
+    if (apps && typeof apps === 'object' && !Array.isArray(apps)) state.apps = { ...apps, ...state.apps };
+    state.apps = overlayWritten(state.apps, state.written);
     if (Array.isArray(snap?.events)) state.events = mergeEvents(snap.events, state.events);
     if (media && typeof media === 'object' && !Array.isArray(media)) state.media = { ...media, ...state.media };
     state.snapTo = num(snap?.toBlock);
@@ -351,10 +410,16 @@ export async function start(root, win = globalThis) {
       ? { state: 'snapshot', text: state.snapTo != null ? `snapshot to block ${state.snapTo}` : 'snapshot' }
       : { state: 'error', text: 'could not load the snapshot' };
   }
+  const doc = win.document;
+  const domReady = doc && doc.readyState === 'loading' && typeof doc.addEventListener === 'function'
+    ? new Promise((r) => doc.addEventListener('DOMContentLoaded', r, { once: true })) : null;
   await loadSnapshot();
+  if (domReady) await domReady;
+  ready = true;
+  if (cur() !== ns) { const o = cur(); o.state = state; o.refresh = refresh; o.redraw = draw; o.renderHome = renderHome; }
   draw();
-  win.addEventListener?.('hashchange', draw);
-  if (typeof ns.live === 'function') await refresh();
+  win.addEventListener?.('hashchange', () => { draw(); win.scrollTo?.(0, 0); });
+  if (typeof cur().live === 'function') await refresh();
   return state;
 }
 

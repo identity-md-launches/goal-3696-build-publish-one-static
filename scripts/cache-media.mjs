@@ -26,7 +26,15 @@ async function loadSharp() {
     const m = await import('sharp');
     return m.default ?? m;
   } catch {
-    return null;
+    // sharp installed outside the repository: SHARP_DIR=<dir containing node_modules/sharp>
+    const dir = process.env.SHARP_DIR;
+    if (!dir) return null;
+    try {
+      const { createRequire } = await import('node:module');
+      return createRequire(join(resolve(dir), 'noop.js'))('sharp');
+    } catch {
+      return null;
+    }
   }
 }
 import { fetchUri } from './media/fetch.mjs';
@@ -37,7 +45,7 @@ export const LIMITS = {
   metadataBytes: 512 * 1024, // download cap per metadata document
   timeoutMs: 20000, // per request
   maxDim: 640, // longest side of a cached version
-  smallBytes: 512 * 1024, // cap for a kept-as-is JPEG/GIF/WebP
+  smallBytes: 200 * 1024 - 1, // every cached file stays under 200 KB
   totalBytes: 80 * 1024 * 1024, // whole media directory budget
 };
 

@@ -58,7 +58,7 @@ export async function rpcCall(rpcUrl, method, params, fetchImpl = globalThis.fet
     try { text = await res.text(); } catch { /* ignore */ }
     throw new RpcError(`${method}: HTTP ${res.status} ${text.slice(0, 200)}`.trim(), {
       status: res.status,
-      rangeLimit: res.status === 413 || (res.status !== 429 && isRangeLimit(text)),
+      rangeLimit: res.status === 413 || (method === 'eth_getLogs' && res.status >= 500) || (res.status !== 429 && isRangeLimit(text)),
     });
   }
   let body;

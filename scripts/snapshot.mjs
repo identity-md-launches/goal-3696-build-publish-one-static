@@ -96,7 +96,7 @@ export async function runSnapshot({
     .filter((a) => Array.isArray(lowerAbis[a]) && lowerAbis[a].some((i) => i && i.type === 'event'));
   if (!relevant.length) return keepOrEmpty('empty', 'no apps with verified event ABIs; nothing to scan');
 
-  const rpcOpts = { rpcUrl, fetch: fetchImpl, retries: readOptions.retries ?? 3, retryDelayMs: readOptions.retryDelayMs ?? 500 };
+  const rpcOpts = { rpcUrl, fetch: fetchImpl, retries: readOptions.retries ?? 6, retryDelayMs: readOptions.retryDelayMs ?? 1000 };
   try {
     const cutoff = await getBlock(toBlock == null ? 'finalized' : Number(toBlock), rpcOpts);
     log(`snapshot: cutoff block ${cutoff.number} ${cutoff.hash}`);
@@ -127,6 +127,8 @@ export async function runSnapshot({
       toBlock: cutoff.number,
       rpcUrl,
       fetch: fetchImpl,
+      retries: 6,
+      retryDelayMs: 1000,
       ...readOptions,
     });
 
