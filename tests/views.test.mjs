@@ -54,9 +54,12 @@ const state = (o = {}) => ({ apps, events, media, names: { [P]: 'alice.eth', [Q]
   status: { state: 'snapshot', text: 'snapshot to block 1006' }, ...o });
 
 test('parseRoute', () => {
-  assert.deepEqual(parseRoute(`#/app/${A.toUpperCase().replace('0X', '0x')}`), { page: 'app', addr: A });
-  assert.deepEqual(parseRoute(`#/profile/${P}/`), { page: 'profile', addr: P });
-  assert.deepEqual(parseRoute('#/people'), { page: 'people' });
+  assert.deepEqual(parseRoute(`#/app/${A.toUpperCase().replace('0X', '0x')}`), { page: 'app', addr: A, pageNo: 1 });
+  assert.deepEqual(parseRoute(`#/profile/${P}/`), { page: 'profile', addr: P, pageNo: 1 });
+  assert.deepEqual(parseRoute(`#/profile/${P}?app=${B}&page=3`), { page: 'profile', addr: P, pageNo: 3, app: B });
+  assert.deepEqual(parseRoute('#/people?page=2'), { page: 'people', pageNo: 2 });
+  assert.deepEqual(parseRoute('#/people?page=0'), { page: 'people', pageNo: 1 });
+  assert.deepEqual(parseRoute('#/people'), { page: 'people', pageNo: 1 });
   assert.equal(parseRoute('#/'), null);
   assert.equal(parseRoute('#/elsewhere'), null);
   assert.equal(parseRoute('#/app/<script>').page, 'bad');
@@ -122,19 +125,21 @@ test('profile page: made and did, grouped by app', () => {
   assert.ok(el3.textContent.includes('nothing made or done'));
 });
 
-test('people: ranked by visible events, never an app, ENS only when valid', () => {
+test('people: ranked by attributed visible events, ENS only when valid', () => {
   const r = rankPeople(state());
-  assert.deepEqual(r.map((x) => x.addr), [P, Q]); // P: wish + mint; Q: wish; transfer/approval hidden; B excluded
+  // P: wish + mint; B: its person-less Poked (newest); Q: wish; transfer/approval hidden
+  assert.deepEqual(r.map((x) => x.addr), [P, B, Q]);
   assert.equal(r[0].count, 2);
+  assert.equal(r[1].isApp, true);
   const el = root();
   route('#/people', el, state());
   const people = el.byClass('person');
-  assert.equal(people.length, 2);
+  assert.equal(people.length, 3);
   assert.ok(people[0].textContent.includes('alice.eth'));
-  assert.ok(people[1].textContent.includes(shortAddr(Q))); // invalid name ignored
+  assert.ok(people[2].textContent.includes(shortAddr(Q))); // invalid name ignored
   assert.ok(!el.textContent.includes('<i>bad</i>'));
   assert.ok(hrefs(el).includes(`#/profile/${Q}`));
-  assert.ok(!hrefs(el).includes(`#/profile/${B}`));
+  assert.ok(hrefs(el).includes(`#/profile/${B}`)); // the app is the person of its person-less event
 });
 
 test('try again on every page once live failed', () => {
@@ -189,12 +194,12 @@ test('start: views and live registered after home started (any order), no live.m
   await start(el, win); // nothing registered: home is drawn
   assert.ok(el.textContent.includes('apps to play with'));
   register(win); // views arrives late -> redraw as people page
-  assert.equal(el.byClass('person').length, 2);
+  assert.equal(el.byClass('person').length, 3);
   let calls = 0;
   win.appcaster.live = async () => { calls++; throw new Error('rpc down'); }; // live arrives late
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(calls, 1);
-  assert.equal(el.byClass('person').length, 2); // snapshot still shown
+  assert.equal(el.byClass('person').length, 3); // snapshot still shown
   const b = el.byClass('retry');
   assert.equal(b.length, 1);
   win.appcaster.live = async () => ({ events: [ev({ block: 3000, args: { contributor: Q, wish: 'x' }, person: Q }), ev({ block: 3001, args: { contributor: Q, wish: 'y' }, person: Q })], names: { [Q]: 'bob.eth' } });
