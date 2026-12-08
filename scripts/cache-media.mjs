@@ -15,10 +15,10 @@
 // Usage: node scripts/cache-media.mjs [--site DIR] [--rpc URL] [--max-mints N]
 //        [--concurrency N] [--refresh] [--offline] [--no-prune]
 import { readFile, writeFile, mkdir, readdir, unlink, stat, rename } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { makeSmall, makeSmallWith } from './media/image.mjs';
+import { makeSmall, makeSmallWith, sniff } from './media/image.mjs';
 
 /** sharp is optional: used when the build environment has it installed, never required. */
 async function loadSharp() {
@@ -38,7 +38,7 @@ async function loadSharp() {
   }
 }
 import { fetchUri } from './media/fetch.mjs';
-import { makeRpc, readTokenUri, parseMetadata, findMints, cleanText, DEFAULT_RPC } from './media/token.mjs';
+import { makeRpc, readTokenUri, parseMetadata, findMints, cleanText, svgText, DEFAULT_RPC } from './media/token.mjs';
 
 export const LIMITS = {
   imageBytes: 8 * 1024 * 1024, // download cap per image
@@ -63,6 +63,18 @@ async function readJson(path, fallback) {
 
 async function exists(path) {
   try { await stat(path); return true; } catch { return false; }
+}
+
+async function writeAtomically(path, contents) {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, contents);
+    await rename(temp, path);
+  } finally {
+    await unlink(temp).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
 }
 
 async function pool(items, n, fn) {
@@ -119,29 +131,45 @@ export async function cacheMedia({
   const media = {};
   let budget = limits.totalBytes;
 
+  const files = new Map();
   const reusable = async (key) => {
     const p = previous[key];
-    if (!p || typeof p !== 'object') return null;
-    if (p.src && typeof p.src === 'string' && CACHE_FILE_RE.test(p.src.replace(/^media\//, '')) &&
-        (await exists(join(mediaDir, p.src.replace(/^media\//, ''))))) return { src: p.src, text: p.text ?? null };
-    return null;
+    if (typeof p?.src !== 'string' || !p.src.startsWith('media/')) return null;
+    const name = p.src.slice('media/'.length);
+    if (!CACHE_FILE_RE.test(name)) return null;
+    if (!files.has(name)) {
+      try {
+        const file = await stat(join(mediaDir, name));
+        if (!file.isFile() || file.size === 0 || file.size > limits.smallBytes || file.size > budget) return null;
+        budget -= file.size;
+        files.set(name, Promise.resolve());
+      } catch (e) {
+        if (e.code === 'ENOENT') return null;
+        throw e;
+      }
+    }
+    return { src: p.src, text: typeof p.text === 'string' ? p.text : null };
   };
 
-  if (sharp === undefined) sharp = await loadSharp();
-  if (sharp) log('using optional sharp for resizing and svg rasterising');
   const store = async (bytes) => {
     const opts = { maxDim: limits.maxDim, maxBytes: limits.smallBytes };
     const small = sharp ? await makeSmallWith(sharp, bytes, opts) : makeSmall(bytes, opts);
     if (small.error) throw new Error(small.error);
-    if (small.buf.length > budget) throw new Error('media directory budget exhausted');
     const name = `${createHash('sha256').update(small.buf).digest('hex')}.${small.ext}`;
-    const path = join(mediaDir, name);
-    if (!(await exists(path))) {
-      await mkdir(mediaDir, { recursive: true });
-      await writeFile(path + '.tmp', small.buf);
-      await rename(path + '.tmp', path);
+    if (!files.has(name)) {
+      if (small.buf.length > budget) throw new Error('media directory budget exhausted');
+      budget -= small.buf.length;
+      const path = join(mediaDir, name);
+      const pending = mkdir(mediaDir, { recursive: true })
+        .then(() => writeAtomically(path, small.buf))
+        .catch((error) => {
+          files.delete(name);
+          budget += small.buf.length;
+          throw error;
+        });
+      files.set(name, pending);
     }
-    budget -= small.buf.length;
+    await files.get(name);
     return `media/${name}`;
   };
 
@@ -150,81 +178,108 @@ export async function cacheMedia({
     return store(got.buf); // type is decided by the bytes, never by headers
   };
 
-  // ---- previews
-  const previewJobs = Object.entries(apps)
-    .filter(([, a]) => typeof a.previewUrl === 'string' && a.previewUrl.trim())
-    .map(([addr, a]) => ({ addr, a }));
-  stats.previews = previewJobs.length;
-  await pool(previewJobs, concurrency, async ({ addr, a }) => {
+  // Reserve space for all reusable entries before fetching any new files.
+  const previews = [];
+  for (const [addr, app] of Object.entries(apps)) {
     const key = `preview:${addr}`;
-    const text = cleanText(a.name ?? '', 120) || null;
+    const text = cleanText(app.name ?? '', 120) || null;
+    const url = typeof app.previewUrl === 'string' ? app.previewUrl.trim() : '';
     const old = await reusable(key);
-    if (old) { media[key] = { src: old.src, text }; stats.reused++; stats.previewsCached++; return; }
-    if (offline) return;
-    try {
-      media[key] = { src: await getImage(a.previewUrl), text };
+    if (url || old) stats.previews++;
+    if (old) {
+      media[key] = { src: old.src, text };
+      stats.reused++;
       stats.previewsCached++;
-    } catch (e) {
-      stats.failed.push(`${key}: ${e.message}`);
-      log(`skip ${key}: ${e.message}`);
+    } else if (url) {
+      previews.push({ key, url, text });
     }
-  });
+  }
 
-  // ---- mints (newest first; older ones beyond maxMints are left to lazy loading)
   const seen = new Set();
-  const mints = findMints(events)
-    .sort((x, y) => y.block - x.block || y.logIndex - x.logIndex)
-    .filter((m) => {
-      const k = `mint:${m.app}:${m.tokenId}`;
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    })
-    .slice(0, Math.max(0, maxMints));
-  stats.mints = mints.length;
-  await pool(mints, concurrency, async (m) => {
-    const key = `mint:${m.app}:${m.tokenId}`;
+  const pendingMints = [];
+  const mints = findMints(events).sort((x, y) => y.block - x.block || y.logIndex - x.logIndex);
+  for (const mint of mints) {
+    const key = `mint:${mint.app}:${mint.tokenId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const old = await reusable(key);
-    if (old) { media[key] = old; stats.reused++; stats.mintsCached++; return; }
-    const prevText = previous[key] && typeof previous[key].text === 'string' ? previous[key].text : null;
-    if (offline) {
-      if (prevText) { media[key] = { src: null, text: prevText }; stats.mintsTextOnly++; }
-      return;
+    if (old) {
+      media[key] = old;
+      stats.reused++;
+      stats.mintsCached++;
+      continue;
     }
-    let text = prevText;
-    let src = null;
-    try {
-      const uri = await readTokenUri(rpc, m.app, m.tokenId, m.block);
-      if (!uri) throw new Error('empty tokenURI');
-      const meta = await fetchUri(uri, { fetchImpl, maxBytes: limits.metadataBytes, timeoutMs: limits.timeoutMs });
-      const parsed = parseMetadata(meta.buf, meta.type);
-      if (parsed.text) text = parsed.text;
-      if (parsed.image) {
+    const prevText = typeof previous[key]?.text === 'string' ? previous[key].text : null;
+    if (prevText) {
+      media[key] = { src: null, text: prevText };
+      stats.mintsTextOnly++;
+    }
+    pendingMints.push({ mint, key, prevText });
+  }
+  stats.mints = seen.size;
+
+  if (!offline) {
+    if (sharp === undefined) sharp = await loadSharp();
+    if (sharp) log('using optional sharp for resizing and svg rasterising');
+    await pool(previews, concurrency, async ({ key, url, text }) => {
+      try {
+        media[key] = { src: await getImage(url), text };
+        stats.previewsCached++;
+      } catch (e) {
+        stats.failed.push(`${key}: ${e.message}`);
+        log(`skip ${key}: ${e.message}`);
+      }
+    });
+
+    // Retry missing artwork newest first. The limit applies only to network work.
+    await pool(pendingMints.slice(0, Math.max(0, maxMints)), concurrency, async ({ mint: m, key, prevText }) => {
+      let text = prevText;
+      let src = null;
+      try {
+        const uri = await readTokenUri(rpc, m.app, m.tokenId, m.block);
+        if (!uri) throw new Error('empty tokenURI');
+        const meta = await fetchUri(uri, { fetchImpl, maxBytes: limits.metadataBytes, timeoutMs: limits.timeoutMs });
+        const type = sniff(meta.buf);
+        const parsed = type ? null : parseMetadata(meta.buf, meta.type);
+        text = (type === 'svg' ? svgText(meta.buf.toString('utf8')) : parsed?.text) || text;
         try {
-          src = await getImage(parsed.image);
+          if (type) {
+            src = await store(meta.buf);
+          } else if (parsed.image) {
+            const image = await fetchUri(parsed.image, { fetchImpl, maxBytes: limits.imageBytes, timeoutMs: limits.timeoutMs });
+            if (!text && sniff(image.buf) === 'svg') text = svgText(image.buf.toString('utf8'));
+            src = await store(image.buf);
+          } else if (parsed.imageData) {
+            src = await store(Buffer.from(parsed.imageData));
+          }
         } catch (e) {
+          stats.failed.push(`${key}: ${e.message}`);
           log(`image unavailable ${key}: ${e.message}`);
         }
+      } catch (e) {
+        stats.failed.push(`${key}: ${e.message}`);
+        log(`token unavailable ${key}: ${e.message}`);
       }
-      // inline image_data / direct SVG are active formats: no rasteriser here -> text card
-    } catch (e) {
-      stats.failed.push(`${key}: ${e.message}`);
-      log(`token unavailable ${key}: ${e.message}`);
-    }
-    if (src || text) {
-      media[key] = { src, text: text || null };
-      if (src) stats.mintsCached++; else stats.mintsTextOnly++;
-    }
-  });
+      if (src || text) {
+        media[key] = { src, text: text || null };
+        if (src) {
+          stats.mintsCached++;
+          if (prevText) stats.mintsTextOnly--;
+        } else if (!prevText) {
+          stats.mintsTextOnly++;
+        }
+      }
+    });
+  }
 
   const sorted = Object.fromEntries(Object.keys(media).sort().map((k) => [k, media[k]]));
   await mkdir(siteDir, { recursive: true });
-  await writeFile(mediaJson, JSON.stringify(sorted, null, 2) + '\n');
+  await writeAtomically(mediaJson, JSON.stringify(sorted, null, 2) + '\n');
 
   if (prune && (await exists(mediaDir))) {
     const used = new Set(Object.values(sorted).map((v) => v.src).filter(Boolean).map((s) => s.replace(/^media\//, '')));
     for (const f of await readdir(mediaDir)) {
-      if ((CACHE_FILE_RE.test(f) && !used.has(f)) || f.endsWith('.tmp')) await unlink(join(mediaDir, f));
+      if (CACHE_FILE_RE.test(f) && !used.has(f)) await unlink(join(mediaDir, f));
     }
   }
   return { media: sorted, stats };
