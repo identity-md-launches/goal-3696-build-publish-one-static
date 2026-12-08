@@ -138,3 +138,32 @@ Site: none found
 | HookSwap(bytes32 id, address sender, int128 amount0, int128 amount1, uint24 swapFee) | {sender} swapped on {app} |
 
 Templates use {argName} from the ABI, plus {app} and {id} (token id of a mint). An event with no address argument leads with {app}, matching "person = first address field, else the app".
+
+## Playable apps (apps with a site) — one-liners
+
+Every app that has a `siteUrl` in site/apps.json gets a one-line description, kept in
+`PLAYABLE_LINES` in scripts/catalogue.mjs (applied only where no description is set). Each was
+written from the README at the launch's `sourceRepoUrl`:
+
+| app | contract | source read |
+|---|---|---|
+| FlashLoanArbitrage | `0x512c9c2f5705fa0f049df5f47192f38edc1afa54` | https://github.com/identity-md-launches/launch-3652-flashloanarbitrage README.md |
+| Changeme | `0x23356e4960e00314949049ecf4651bd284294639` | https://github.com/identity-md-launches/launch-3609-workflow-contract-stage-context README.md |
+| FiveWords | `0x241cc9f4525d6184b29e0bbc9f8af015dcaa4ea2` | https://github.com/identity-md-launches/launch-3460-workflow-contract-stage-context README.md |
+| IMDDaily | `0xb8fd2b7fb37cbf03a26b4c4688ed5cce86c0a9c5` | https://github.com/identity-md-launches/launch-2368-the-imd-daily README.md |
+| IMDDailyVault | `0x3343692c3667852a1d4a7d8052c24862e6c523c0` | same repo README.md (names this address as the vault) |
+
+FiveWords templates (from its ABI and README): `WordAdded` → "{wallet} wrote the word "{word}" into
+image {image} of {app}", `ImageOrdered` → "{payer} asked the swarm to draw image {image} of {app}",
+`ImageDelivered` → "the swarm drew image {image} of {app}". Changeme `Contributed` uses the
+requester's sentence "{contributor} made a wish: {wish}". The maker
+0xb9aae5df8205c0393e58782cd437bdeb94f1421d is set only on apps named changeme and fivewords.
+
+## How it is applied
+
+`node scripts/catalogue.mjs` (full rebuild) and `node scripts/catalogue.mjs --overlay` (offline,
+committed apps.json only) both lay site/written.json over apps.json by contract: a string
+description/https siteUrl/template replaces; null or missing keeps the existing value (previews,
+templates, sites); unknown contracts are ignored. The 8 keys were re-checked against the top 8 by
+visible event count in the committed site/events.json (blocks 26130075–26586955): same set.
+Counts after `--overlay`: 517 contracts, 210 launches, 6 contracts with a site (5 sites), 8 reviewed apps.
